@@ -89,6 +89,59 @@ def parse_pna_table(page: str) -> dict[str, dict]:
     return gauges
 
 
+RIOALERT_URL = "https://rioalert.com.ar/puertos/{slug}"
+RIOALERT_SLUGS = {"PILCOMAYO": "pilcomayo-clorinda"}  # PNA name -> RíoAlert slug when they differ
+RIOALERT_DESC = re.compile(
+    r"Hoy ([\d,]+) m \((\d{2})/(\d{2}) (\d{2}):(\d{2}), [^)]+\), ([^.]+)\. "
+    r"Alerta ([\d,]+) m · evacuación ([\d,]+) m\.(?: INA: ([\d,]+) m para el (\d{2}/\d{2})\.)?")
+
+
+def parse_rioalert(page: str, today: datetime) -> dict | None:
+    """Parse a RíoAlert port page (it relays the same Prefectura reading) into a gauge dict."""
+    desc = re.search(r'<meta name="description" content="([^"]*)"', page)
+    m = RIOALERT_DESC.search(html.unescape(desc.group(1))) if desc else None
+    if not m:
+        return None
+    level, day, mon, hh, mm, trend, alert, evac, ina, ina_day = m.groups()
+    year = today.year - (1 if int(mon) > today.month + 1 else 0)
+    when = datetime(year, int(mon), int(day), int(hh), int(mm), tzinfo=TZ_AR)
+    river = re.search(r"Altura del río ([^<]+?) en ", page)
+    gauge = {
+        "river": river.group(1) if river else "",
+        "level": _num(level),
+        "change": None,  # computed from the previous reading
+        "time": when.strftime("%d/") + list(MONTHS)[when.month - 1] + when.strftime("/%y - %H%M"),
+        "status": trend.strip().upper(),
+        "alert": _num(alert),
+        "evacuation": _num(evac),
+        "source": "RíoAlert (dato de Prefectura)",
+    }
+    if ina:
+        gauge["forecast"] = f"{_num(ina):.2f} m para el {ina_day}"
+    return gauge
+
+
+def fetch_gauges(cfg: dict) -> tuple[dict[str, dict], str]:
+    """Prefectura first; if it does not answer (it blocks many foreign IPs), RíoAlert per port."""
+    try:
+        return parse_pna_table(fetch(PNA_URL, timeout=10).decode("utf-8", "replace")), PNA_URL
+    except Exception as exc:  # noqa: BLE001
+        print(f"Prefectura unavailable ({type(exc).__name__}), using RíoAlert", file=sys.stderr)
+    gauges, now = {}, datetime.now(TZ_AR)
+    for port in cfg["ports"]:
+        slug = RIOALERT_SLUGS.get(port, port.lower().replace(" ", "-"))
+        try:
+            g = parse_rioalert(fetch(RIOALERT_URL.format(slug=slug)).decode("utf-8", "replace"), now)
+        except Exception as exc:  # noqa: BLE001
+            print(f"RíoAlert {slug}: {type(exc).__name__}", file=sys.stderr)
+            continue
+        if g:
+            gauges[port] = g
+    if not gauges:
+        raise RuntimeError("no river source answered")
+    return gauges, "https://rioalert.com.ar"
+
+
 def change_over(history: list[list], hours: int, now_time: datetime) -> float | None:
     """Level change versus the reading closest to `hours` ago, from [[iso, level], ...]."""
     target = now_time - timedelta(hours=hours)
@@ -123,12 +176,16 @@ def river_message(port: str, g: dict, history: list[list], when: datetime) -> st
         if over > 0:
             ref += f" (está {over:.2f} m por encima)"
         lines.append(ref)
+    if g.get("forecast"):
+        lines.append(f"   Pronóstico INA: {g['forecast']}")
     return "\n".join(lines)
 
 
 def check_river(state: dict, cfg: dict, page: str | None = None) -> list[str]:
-    page = page if page is not None else fetch(PNA_URL).decode("utf-8", "replace")
-    gauges = parse_pna_table(page)
+    if page is not None:
+        gauges, source = parse_pna_table(page), PNA_URL
+    else:
+        gauges, source = fetch_gauges(cfg)
     rivers = state.setdefault("rivers", {})
     blocks, warnings = [], []
     for port in cfg["ports"]:
@@ -145,6 +202,8 @@ def check_river(state: dict, cfg: dict, page: str | None = None) -> list[str]:
         st["history"] = ([h for h in st["history"] if h[0] != when.isoformat()]
                          + [[when.isoformat(), g["level"]]])[-HISTORY_LEN:]
         st["last_time"] = when.isoformat()
+        if g["change"] is None and len(st["history"]) > 1:
+            g["change"] = round(g["level"] - st["history"][-2][1], 2)
         blocks.append(river_message(port, g, st["history"], when))
         if g["change"] is not None and g["change"] * 100 >= cfg["rise_alert_cm"]:
             warnings.append(f"🚨 {port.title()}: subió {fmt_cm(g['change'])} en 3 horas.")
@@ -155,7 +214,8 @@ def check_river(state: dict, cfg: dict, page: str | None = None) -> list[str]:
         st["prev_level"] = g["level"]
     if not blocks and not warnings:
         return []
-    return ["\n\n".join(warnings + blocks + [f"Fuente: Prefectura Naval · {PNA_URL}"])]
+    label = "Prefectura Naval" if source == PNA_URL else "RíoAlert, con datos de Prefectura Naval"
+    return ["\n\n".join(warnings + blocks + [f"Fuente: {label} · {source}"])]
 
 
 # ---------------------------------------------------------------- SMN warnings
@@ -227,7 +287,10 @@ def check_smn(state: dict, cfg: dict) -> list[str]:
     if cfg["lat"] is None:
         return []
     now = datetime.now(timezone.utc)
-    rss = ET.fromstring(fetch(SMN_CAP_RSS))
+    try:
+        rss = ET.fromstring(fetch(SMN_CAP_RSS))
+    except (ET.ParseError, OSError):  # the feed sometimes answers with an HTML error page
+        rss = ET.fromstring(fetch(SMN_CAP_RSS))
     links = [item.findtext("link") or "" for item in rss.iter("item")]
     seen: dict[str, bool] = state.get("cap_seen", {})
     # The same warning is often published in several CAP files: dedupe by content.
@@ -321,7 +384,7 @@ def load_config() -> dict:
     return {
         "token": os.environ.get("TELEGRAM_TOKEN", "").strip(),
         "chats": [c.strip() for c in os.environ.get("TELEGRAM_CHAT_ID", "").split(",") if c.strip()],
-        "ports": [p.strip().upper() for p in os.environ.get("RIVER_PORTS", "FORMOSA,PILCOMAYO").split(",") if p.strip()],
+        "ports": [p.strip().upper() for p in (os.environ.get("RIVER_PORTS") or "FORMOSA,PILCOMAYO").split(",") if p.strip()],
         "lat": fnum("ALERT_LAT"),
         "lon": fnum("ALERT_LON"),
         "rise_alert_cm": fnum("RISE_ALERT_CM") or 5,

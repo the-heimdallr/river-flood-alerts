@@ -70,6 +70,28 @@ class TestRiver(unittest.TestCase):
         self.assertIn("No encontré", ra.check_river({}, cfg, page())[0])
 
 
+RIOALERT = ('<meta name="description" content="Hoy 9,60 m (28/12 18:00, Prefectura), subiendo. '
+            'Alerta 5,35 m · evacuación 6,00 m. INA: 9,91 m para el 29/12. Histórico y fuentes en RíoAlert AI." />'
+            '<h1>Altura del río Paraguay en Pilcomayo</h1>')
+
+
+class TestRioAlert(unittest.TestCase):
+    def test_parse_rioalert(self):
+        g = ra.parse_rioalert(RIOALERT, datetime(2026, 12, 28, tzinfo=ra.TZ_AR))
+        self.assertEqual(g["level"], 9.60)
+        self.assertEqual(g["evacuation"], 6.00)
+        self.assertEqual(g["time"], "28/DEC/26 - 1800")
+        self.assertEqual(g["forecast"], "9.91 m para el 29/12")
+        self.assertEqual(g["river"], "Paraguay")
+
+    def test_year_rollover(self):
+        g = ra.parse_rioalert(RIOALERT, datetime(2027, 1, 2, tzinfo=ra.TZ_AR))
+        self.assertTrue(g["time"].endswith("/26 - 1800"))
+
+    def test_unparseable_page(self):
+        self.assertIsNone(ra.parse_rioalert("<html></html>", datetime(2026, 12, 28, tzinfo=ra.TZ_AR)))
+
+
 class TestSmn(unittest.TestCase):
     now = datetime(2026, 12, 28, 22, 0, tzinfo=timezone.utc)
 

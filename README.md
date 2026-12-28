@@ -37,7 +37,7 @@ python3 -m unittest discover tests
 
 ## Data sources
 
-- [Prefectura Naval Argentina – Altura de ríos](https://contenidosweb.prefecturanaval.gob.ar/alturas/)
+- [Prefectura Naval Argentina – Altura de ríos](https://contenidosweb.prefecturanaval.gob.ar/alturas/) (it often blocks foreign IPs such as GitHub runners; then the same reading is taken from [RíoAlert](https://rioalert.com.ar), which also adds the INA forecast when available)
 - [SMN Argentina – CAP warnings](https://ssl.smn.gob.ar/CAP/AR.php)
 - [Open-Meteo](https://open-meteo.com/) (CC BY 4.0)
 
