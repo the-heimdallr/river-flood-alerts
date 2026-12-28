@@ -1,0 +1,46 @@
+name: Check river and weather
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"   # every 30 minutes (GitHub may delay scheduled runs a few minutes)
+  workflow_dispatch:
+
+concurrency:
+  group: river-check
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: state
+          key: river-state-${{ github.run_id }}
+          restore-keys: river-state-
+
+      - name: Run checks
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ALERT_LAT: ${{ secrets.ALERT_LAT }}
+          ALERT_LON: ${{ secrets.ALERT_LON }}
+          RIVER_PORTS: ${{ vars.RIVER_PORTS }}
+          LEVEL_ALERT: ${{ vars.LEVEL_ALERT }}
+          RISE_ALERT_CM: ${{ vars.RISE_ALERT_CM }}
+          RAIN_ALERT_MM: ${{ vars.RAIN_ALERT_MM }}
+        run: python3 river_alerts.py --state state/state.json
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: state
+          key: river-state-${{ github.run_id }}
