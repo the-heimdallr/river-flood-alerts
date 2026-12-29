@@ -100,6 +100,37 @@ class TestSmn(unittest.TestCase):
         self.assertTrue(ra.point_in_polygon(-26.18, -58.17, poly))
         self.assertFalse(ra.point_in_polygon(-34.6, -58.4, poly))
 
+    def test_cap_links_from_rss_and_html(self):
+        url = "https://ssl.smn.gob.ar/feeds/CAP/xml_generados/CAP_20261229084500_Viento_Patagonia_alertas_alertas_{}.xml"
+        rss = f"<rss><channel><item><link>{url.format(1)}</link></item><item><link>{url.format(2)}</link></item></channel></rss>"
+        page = f'<!DOCTYPE html><html><body><a href="{url.format(1)}">1</a> <a href="{url.format(2)}">2</a> {url.format(1)}</body>'
+        self.assertEqual(ra.cap_links(rss), [url.format(1), url.format(2)])
+        self.assertEqual(ra.cap_links(page), [url.format(1), url.format(2)])
+        self.assertEqual(ra.cap_links("<html>error</html>"), [])
+
+    def test_fetch_retries_transient_errors_only(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        calls = []
+
+        def fake(codes):
+            def urlopen(req, timeout):
+                calls.append(1)
+                code = codes.pop(0)
+                if code != 200:
+                    raise urllib.error.HTTPError(req.full_url, code, "x", {}, None)
+                return io.BytesIO(b"ok")
+            return urlopen
+        with mock.patch.object(ra.time, "sleep"), mock.patch.object(ra.urllib.request, "urlopen", fake([503, 429, 200])):
+            self.assertEqual(ra.fetch("https://example.invalid"), b"ok")
+        self.assertEqual(len(calls), 3)
+        calls.clear()
+        with mock.patch.object(ra.time, "sleep"), mock.patch.object(ra.urllib.request, "urlopen", fake([404])):
+            with self.assertRaises(urllib.error.HTTPError):
+                ra.fetch("https://example.invalid")
+        self.assertEqual(len(calls), 1)
+
     def test_cap_matches_current_alert(self):
         w = ra.cap_matches(CAP.format(expires="2026-12-29T14:59:59-03:00").encode(), -26.18, -58.17, self.now)
         self.assertEqual(w["event"], "Tormentas")

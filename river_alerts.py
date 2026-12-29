@@ -18,6 +18,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -26,6 +28,8 @@ from pathlib import Path
 
 PNA_URL = "https://contenidosweb.prefecturanaval.gob.ar/alturas/"
 SMN_CAP_RSS = "https://ssl.smn.gob.ar/CAP/AR.php"
+# The feed answers either RSS or an HTML page with the same links, so links are taken by pattern.
+CAP_LINK = re.compile(r"https?://[^\s\"'<>]+/xml_generados/[^\s\"'<>]+\.xml")
 OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
 USER_AGENT = "Mozilla/5.0 (river-flood-alerts)"
 TZ_AR = timezone(timedelta(hours=-3))
@@ -38,10 +42,21 @@ HISTORY_LEN = 24  # readings kept per gauge (3 days at one reading every 3 hours
 
 # ---------------------------------------------------------------- HTTP
 
-def fetch(url: str, timeout: int = 25) -> bytes:
+def fetch(url: str, timeout: int = 25, tries: int = 3) -> bytes:
+    """GET with retries for transient failures (5xx, 429, network errors), with backoff."""
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 and exc.code != 429 or attempt == tries - 1:
+                raise
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == tries - 1:
+                raise
+        time.sleep(2 * 2 ** attempt)
+    raise AssertionError("unreachable")
 
 
 # ---------------------------------------------------------------- river gauges
@@ -283,15 +298,19 @@ def smn_message(w: dict) -> str:
     return "\n".join(text)
 
 
+def cap_links(feed: str) -> list[str]:
+    """CAP file links in feed order, without duplicates (works for the RSS and the HTML page)."""
+    return list(dict.fromkeys(html.unescape(m) for m in CAP_LINK.findall(feed)))
+
+
 def check_smn(state: dict, cfg: dict) -> list[str]:
     if cfg["lat"] is None:
         return []
     now = datetime.now(timezone.utc)
-    try:
-        rss = ET.fromstring(fetch(SMN_CAP_RSS))
-    except (ET.ParseError, OSError):  # the feed sometimes answers with an HTML error page
-        rss = ET.fromstring(fetch(SMN_CAP_RSS))
-    links = [item.findtext("link") or "" for item in rss.iter("item")]
+    links = cap_links(fetch(SMN_CAP_RSS).decode("utf-8", "replace"))
+    if not links:  # an error page instead of the list: try once more
+        time.sleep(5)
+        links = cap_links(fetch(SMN_CAP_RSS).decode("utf-8", "replace"))
     seen: dict[str, bool] = state.get("cap_seen", {})
     # The same warning is often published in several CAP files: dedupe by content.
     sent: dict[str, str] = {k: v for k, v in state.get("smn_sent", {}).items()
@@ -306,7 +325,8 @@ def check_smn(state: dict, cfg: dict) -> list[str]:
         try:
             w = cap_matches(fetch(link, timeout=15), cfg["lat"], cfg["lon"], now)
         except Exception as exc:  # noqa: BLE001 - one bad file must not stop the rest
-            print(f"CAP skipped ({type(exc).__name__}): {link}", file=sys.stderr)
+            # Not marked as seen, so the next run tries it again.
+            print(f"CAP skipped ({type(exc).__name__} {getattr(exc, 'code', '')}): {link}", file=sys.stderr)
             continue
         new_seen[link] = w is not None
         if w:
