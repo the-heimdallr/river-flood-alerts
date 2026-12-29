@@ -24,7 +24,10 @@ Runs for free on a GitHub Actions schedule, no server and no API keys.
 4. Optional repository **variables**: `RIVER_PORTS` (default `FORMOSA,PILCOMAYO`, names exactly
    as in the Prefectura table), `LEVEL_ALERT` (meters), `RISE_ALERT_CM` (default 5),
    `RAIN_ALERT_MM` (default 15).
-5. Run the workflow once from the Actions tab.
+5. Run the workflow once from the Actions tab. That starts the chain: each run checks every
+   30 minutes for about 5.5 hours and then starts the next one, because GitHub's own scheduler
+   skips most short-interval cron runs. A cron every 3 hours restarts the chain if it breaks,
+   and cancelling a run stops it.
 
 State (already reported readings and warnings) lives in the Actions cache, so nothing is committed.
 
